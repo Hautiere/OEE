@@ -271,6 +271,72 @@ function downloadJSON(data) {
   URL.revokeObjectURL(url);
 }
 
+// ── JSON Import — reconstruct internal data from export payload ───────────────
+function importFromPayload(payload) {
+  // Accept both raw internal format (sites[]) and export format (machines[]+sites[])
+  if (payload.sites && payload.machines) {
+    // Export format: rebuild hierarchy from sites[] skeleton + machines[] data
+    const machineMap = {};
+    payload.machines.forEach(m => {
+      machineMap[m.machineId] = {
+        id:            m.machineId,
+        name:          m.name,
+        type:          m.type || "Other",
+        function:      m.function || "Other",
+        status:        m.currentStatus || "idle",
+        serialNumber:  m.serialNumber || "",
+        manufacturer:  m.manufacturer || "",
+        yearInstalled: m.yearInstalled || "",
+        cadenceRef:    m.referenceRate || 0,
+        notes:         m.notes || "",
+        tags:          m.tags || [],
+        weekOverrides: {},
+        plannedMaint:  (m.plannedMaintenance||[]).map(pm=>({
+          id:          pm.id || uid(),
+          date:        pm.date,
+          startTime:   pm.startTime,
+          durationMin: pm.durationMin,
+          type:        pm.type,
+          reason:      pm.reason,
+        })),
+        events: (m.events||[]).map(e=>({
+          id:       e.eventId || uid(),
+          type:     e.type,
+          start:    e.startTime,
+          end:      e.endTime,
+          note:     e.note || "",
+          goodPct:  e.qualityPct || 0,
+        })),
+      };
+    });
+    const rebuilt = {
+      sites: payload.sites.map(s=>({
+        id:   s.siteId,
+        name: s.name,
+        description: s.description || "",
+        buildings: (s.buildings||[]).map(b=>({
+          id:   b.buildingId,
+          name: b.name,
+          description: b.description || "",
+          workshops: (b.workshops||[]).map(w=>({
+            id:   w.workshopId,
+            name: w.name,
+            description: w.description || "",
+            oeeThreshold: w.oeeThreshold || { good:0.85, warn:0.65 },
+            machines: (w.machineIds||[]).map(mid=>machineMap[mid]).filter(Boolean),
+          }))
+        }))
+      }))
+    };
+    return { ok:true, data:rebuilt };
+  }
+  // Raw internal format (direct localStorage snapshot)
+  if (payload.sites && Array.isArray(payload.sites)) {
+    return { ok:true, data:{ sites: payload.sites } };
+  }
+  return { ok:false, error:"Unrecognized format. Expected { sites, machines } or { sites }." };
+}
+
 // ══════════════════════════════════════════════════════════════════════════════
 // CALENDAR PICKER
 // ══════════════════════════════════════════════════════════════════════════════
@@ -835,34 +901,82 @@ function AlertsModule({ t, allMachines }) {
   );
 }
 
-function ReportsModule({ t, data }) {
-  const [exporting, setExporting] = useState(false);
-  const doExport = () => { setExporting(true); setTimeout(()=>{ downloadJSON(data); setExporting(false); }, 400); };
-  const allM=data.sites.flatMap(s=>s.buildings.flatMap(b=>b.workshops.flatMap(w=>w.machines)));
-  const withOEE=allM.filter(m=>(m.events||[]).length>0);
+function ReportsModule({ t, data, onImport }) {
+  const [exporting,    setExporting]    = useState(false);
+  const [importState,  setImportState]  = useState("idle"); // idle | parsing | preview | error | success
+  const [importData,   setImportData]   = useState(null);
+  const [importError,  setImportError]  = useState("");
+  const [importSummary,setImportSummary]= useState(null);
+  const fileRef = useRef(null);
+
+  const doExport = () => {
+    setExporting(true);
+    setTimeout(()=>{ downloadJSON(data); setExporting(false); }, 400);
+  };
+
+  const handleFile = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setImportState("parsing");
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const raw = JSON.parse(ev.target.result);
+        const result = importFromPayload(raw);
+        if (!result.ok) { setImportState("error"); setImportError(result.error); return; }
+        const imported = result.data;
+        const allM = imported.sites.flatMap(s=>s.buildings.flatMap(b=>b.workshops.flatMap(w=>w.machines)));
+        setImportSummary({
+          sites:    imported.sites.length,
+          machines: allM.length,
+          events:   allM.reduce((s,m)=>s+(m.events||[]).length,0),
+          exportedAt: raw.exportedAt || "unknown",
+        });
+        setImportData(imported);
+        setImportState("preview");
+      } catch(err) {
+        setImportState("error");
+        setImportError("Invalid JSON: " + err.message);
+      }
+    };
+    reader.readAsText(file);
+    // Reset file input so same file can be re-selected
+    e.target.value = "";
+  };
+
+  const confirmImport = () => {
+    onImport(importData);
+    setImportState("success");
+    setImportData(null);
+    setTimeout(()=>setImportState("idle"), 3000);
+  };
+
+  const cancelImport = () => { setImportState("idle"); setImportData(null); setImportError(""); };
+
+  const allM    = data.sites.flatMap(s=>s.buildings.flatMap(b=>b.workshops.flatMap(w=>w.machines)));
+  const withOEE = allM.filter(m=>(m.events||[]).length>0);
+
+  const inpStyle = { background:t.input, color:t.text, border:`1px solid ${t.inputBorder}`, borderRadius:6, padding:"8px 10px", fontSize:12, width:"100%", boxSizing:"border-box", fontFamily:"inherit", outline:"none" };
+
   return(
-    <div style={{ display:"flex",flexDirection:"column",gap:14,maxWidth:720 }}>
-      {/* Export card */}
+    <div style={{ display:"flex",flexDirection:"column",gap:14,maxWidth:740 }}>
+
+      {/* ── EXPORT ── */}
       <Card t={t} borderColor="#4299e144">
-        <SLabel t={t}>📤 Data Export (evol2)</SLabel>
+        <SLabel t={t}>📤 Export Data</SLabel>
         <div style={{ display:"flex",alignItems:"flex-start",gap:20,flexWrap:"wrap" }}>
           <div style={{ flex:1,minWidth:200 }}>
             <div style={{ fontSize:12,color:t.text,fontWeight:600,marginBottom:6 }}>JSON Export — Machine Integration Format</div>
             <div style={{ fontSize:11,color:t.textMuted,lineHeight:1.7,marginBottom:12 }}>
-              Exports all asset hierarchy, OEE history, event logs and planned maintenance windows.
-              The JSON schema is designed for future <strong style={{ color:t.text }}>PLC / SCADA / MES integration</strong>:
-              each machine has a stable <code style={{ color:"#63b3ed",background:t.cardBg2,padding:"1px 5px",borderRadius:3 }}>machineId</code> to use as a foreign key.
+              Full export of your asset tree, OEE history, events and planned maintenance.
+              Designed for <strong style={{ color:t.text }}>PLC / SCADA / MES integration</strong> —
+              each machine has a stable <code style={{ color:"#63b3ed",background:t.cardBg2,padding:"1px 5px",borderRadius:3 }}>machineId</code>.
             </div>
-            <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:14,fontSize:10,color:t.textMuted }}>
-              {[
-                ["Sites",data.sites.length],
-                ["Machines",allM.length],
-                ["With OEE data",withOEE.length],
-                ["Total events",allM.reduce((s,m)=>s+(m.events||[]).length,0)],
-              ].map(([l,v])=>(
+            <div style={{ display:"grid",gridTemplateColumns:"repeat(2,1fr)",gap:8,marginBottom:14 }}>
+              {[["Sites",data.sites.length],["Machines",allM.length],["With OEE",withOEE.length],["Events",allM.reduce((s,m)=>s+(m.events||[]).length,0)]].map(([l,v])=>(
                 <div key={l} style={{ background:t.cardBg2,borderRadius:6,padding:"7px 12px" }}>
-                  <div style={{ fontSize:15,fontWeight:900,color:t.text,fontFamily:"monospace" }}>{v}</div>
-                  <div style={{ fontSize:9,color:t.textFaint,marginTop:1 }}>{l}</div>
+                  <div style={{ fontSize:16,fontWeight:900,color:t.text,fontFamily:"monospace" }}>{v}</div>
+                  <div style={{ fontSize:9,color:t.textFaint }}>{l}</div>
                 </div>
               ))}
             </div>
@@ -871,35 +985,92 @@ function ReportsModule({ t, data }) {
               {exporting?"⏳ Preparing…":"⬇️ Download JSON"}
             </button>
           </div>
-          <div style={{ background:t.cardBg2,borderRadius:8,padding:"12px 14px",fontSize:9,color:t.textFaint,fontFamily:"monospace",minWidth:200,maxWidth:280,lineHeight:1.6,border:`1px solid ${t.cardBorder}` }}>
-            <div style={{ color:t.textMuted,fontWeight:700,marginBottom:6,fontSize:10 }}>Schema preview</div>
-            {`{
-  exportedAt: "ISO8601",
-  schema: { note, formula },
-  summary: { totalSites, … },
-  sites: [ hierarchy ],
-  machines: [{
-    machineId,  ← FK for SCADA
-    name, type,
-    currentStatus,
-    oeeHistory: [{
-      weekStart,
-      availability,
-      performance,
-      quality, oee
-    }],
-    events: [{
-      eventId, type,
-      startTime, endTime,
-      durationMin,
-      qualityPct
-    }],
-    plannedMaintenance
-  }]
-}`.split('\n').map((l,i)=><div key={i}>{l}</div>)}
+          <div style={{ background:t.cardBg2,borderRadius:8,padding:"12px 14px",fontSize:9,color:t.textFaint,fontFamily:"monospace",minWidth:190,maxWidth:260,lineHeight:1.7,border:`1px solid ${t.cardBorder}` }}>
+            <div style={{ color:t.textMuted,fontWeight:700,marginBottom:6,fontSize:10 }}>Schema</div>
+            {["{ exportedAt, schema,","  summary, sites[],","  machines: [{","    machineId,  ← FK","    name, type, status,","    oeeHistory: [{ … }],","    events: [{ … }],","    plannedMaintenance","  }]","}"].map((l,i)=><div key={i}>{l}</div>)}
           </div>
         </div>
       </Card>
+
+      {/* ── IMPORT ── */}
+      <Card t={t} borderColor={importState==="error"?"#ff174444":importState==="success"?"#00e67644":"#ff910044"}>
+        <SLabel t={t}>📥 Import Data</SLabel>
+
+        {importState==="idle"&&(
+          <div style={{ display:"flex",flexDirection:"column",gap:14 }}>
+            <div style={{ fontSize:11,color:t.textMuted,lineHeight:1.7 }}>
+              Import a previously exported JSON file to restore or update your asset data.
+              <br/>Your current data will be <strong style={{ color:"#ff9100" }}>replaced after confirmation</strong>.
+              Export a backup first if needed.
+            </div>
+            <div style={{ display:"flex",gap:12,flexWrap:"wrap",alignItems:"center" }}>
+              <input ref={fileRef} type="file" accept=".json,application/json" onChange={handleFile}
+                style={{ display:"none" }}/>
+              <button onClick={()=>fileRef.current?.click()}
+                style={{ padding:"11px 24px",background:"#1a3020",color:"#00e676",border:"1px solid #00e67644",borderRadius:8,cursor:"pointer",fontSize:13,fontWeight:700,display:"flex",alignItems:"center",gap:8 }}>
+                📂 Choose JSON file
+              </button>
+              <div style={{ fontSize:10,color:t.textFaint }}>Accepts: export JSON, internal backup</div>
+            </div>
+          </div>
+        )}
+
+        {importState==="parsing"&&(
+          <div style={{ padding:"20px 0",textAlign:"center",color:t.textMuted,fontSize:12 }}>⏳ Parsing file…</div>
+        )}
+
+        {importState==="error"&&(
+          <div style={{ display:"flex",flexDirection:"column",gap:12 }}>
+            <div style={{ background:"#1a0a0a",border:"1px solid #ff174444",borderRadius:8,padding:"12px 16px" }}>
+              <div style={{ fontSize:12,fontWeight:700,color:"#fc8181",marginBottom:4 }}>❌ Import failed</div>
+              <div style={{ fontSize:11,color:"#fc8181aa",fontFamily:"monospace" }}>{importError}</div>
+            </div>
+            <button onClick={cancelImport} style={{ padding:"8px 20px",background:t.cardBg2,color:t.text,border:`1px solid ${t.cardBorder}`,borderRadius:6,cursor:"pointer",fontSize:11,fontWeight:700,alignSelf:"flex-start" }}>← Try again</button>
+          </div>
+        )}
+
+        {importState==="preview"&&importSummary&&(
+          <div style={{ display:"flex",flexDirection:"column",gap:14 }}>
+            <div style={{ background:"#0a1a0a",border:"1px solid #00e67644",borderRadius:8,padding:"14px 16px" }}>
+              <div style={{ fontSize:11,fontWeight:700,color:"#00e676",marginBottom:10 }}>✅ File validated — ready to import</div>
+              <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(120px,1fr))",gap:8,marginBottom:10 }}>
+                {[["Sites",importSummary.sites],["Machines",importSummary.machines],["Events",importSummary.events]].map(([l,v])=>(
+                  <div key={l} style={{ background:t.cardBg2,borderRadius:6,padding:"7px 12px" }}>
+                    <div style={{ fontSize:16,fontWeight:900,color:"#00e676",fontFamily:"monospace" }}>{v}</div>
+                    <div style={{ fontSize:9,color:t.textFaint }}>{l}</div>
+                  </div>
+                ))}
+              </div>
+              {importSummary.exportedAt!=="unknown"&&(
+                <div style={{ fontSize:10,color:t.textFaint }}>Exported at: {new Date(importSummary.exportedAt).toLocaleString()}</div>
+              )}
+            </div>
+            <div style={{ background:"#1a0d00",border:"1px solid #ff910044",borderRadius:8,padding:"10px 14px",fontSize:11,color:"#ff9100" }}>
+              ⚠️ This will <strong>replace all current data</strong>. Export a backup first if needed.
+            </div>
+            <div style={{ display:"flex",gap:10 }}>
+              <button onClick={confirmImport}
+                style={{ flex:1,padding:"10px",background:"#00e676",color:"#000",border:"none",borderRadius:7,cursor:"pointer",fontSize:12,fontWeight:900 }}>
+                ✅ Confirm Import
+              </button>
+              <button onClick={cancelImport}
+                style={{ flex:1,padding:"10px",background:t.cardBg2,color:t.text,border:`1px solid ${t.cardBorder}`,borderRadius:7,cursor:"pointer",fontSize:12 }}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {importState==="success"&&(
+          <div style={{ padding:"20px 0",textAlign:"center" }}>
+            <div style={{ fontSize:28,marginBottom:8 }}>✅</div>
+            <div style={{ fontSize:13,fontWeight:700,color:"#00e676" }}>Data imported successfully!</div>
+            <div style={{ fontSize:10,color:t.textFaint,marginTop:4 }}>Tree and OEE data have been updated.</div>
+          </div>
+        )}
+      </Card>
+
+      {/* ── ROADMAP ── */}
       <Card t={t}>
         <SLabel t={t}>🔮 Upcoming Reports</SLabel>
         <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(200px,1fr))",gap:10 }}>
@@ -1207,7 +1378,7 @@ export default function App() {
 
           {/* Non-asset modules */}
           {navMod==="alerts"&&<AlertsModule t={t} allMachines={allM}/>}
-          {navMod==="reports"&&<ReportsModule t={t} data={data}/>}
+          {navMod==="reports"&&<ReportsModule t={t} data={data} onImport={d=>{ setData(d); setSel(null); setNavMod("assets"); }}/>}
           {navMod==="settings"&&<SettingsModule t={t} theme={theme} setTheme={setTheme} data={data} setData={setData}/>}
           {navMod==="oee"&&(
             <div style={{ maxWidth:900 }}>
@@ -1268,17 +1439,133 @@ export default function App() {
                     const clabel={site:"Building",building:"Workshop",workshop:"Machine"}[sel.type];
                     const cnts=countM(selNode);
                     const children=sel.type==="site"?selNode.buildings:sel.type==="building"?selNode.workshops:selNode.machines;
+                    const inpS={background:t.input,color:t.text,border:`1px solid ${t.inputBorder}`,borderRadius:6,padding:"8px 10px",fontSize:12,width:"100%",boxSizing:"border-box",fontFamily:"inherit",outline:"none"};
                     return<div style={{ display:"flex",flexDirection:"column",gap:14 }}>
+                      {/* ─── IDENTITY CARD ─── */}
                       <Card t={t}>
-                        <div style={{ display:"flex",alignItems:"center",gap:16 }}>
-                          <div style={{ fontSize:32 }}>{icons[sel.type]||"⚙️"}</div>
-                          <div style={{ flex:1 }}>
-                            <input value={selNode.name} onChange={e=>upd({name:e.target.value})} style={{ background:"none",border:"none",color:t.text,fontSize:17,fontWeight:700,width:"100%",outline:"none",fontFamily:"inherit",padding:0 }}/>
-                            <div style={{ fontSize:10,color:t.textFaint,marginTop:4 }}>{cnts.total} machines · {cnts.running} running · {cnts.down} anomal{cnts.down===1?"y":"ies"}</div>
+                        <div style={{ display:"flex",alignItems:"flex-start",gap:14,flexWrap:"wrap" }}>
+                          <div style={{ width:46,height:46,borderRadius:10,background:t.cardBg2,border:`1px solid ${t.cardBorder}`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:24,flexShrink:0 }}>
+                            {icons[sel.type]||"⚙️"}
                           </div>
-                          <button onClick={()=>setConf({type:sel.type,id:sel.id})} style={{ padding:"6px 12px",background:"#1a0a0a",color:"#fc8181",border:"1px solid #ff174433",borderRadius:6,cursor:"pointer",fontSize:10 }}>🗑️</button>
+                          <div style={{ flex:1,minWidth:200 }}>
+                            {/* Editable name — large */}
+                            <input
+                              value={selNode.name}
+                              onChange={e=>upd({name:e.target.value})}
+                              style={{ background:"none",border:"none",borderBottom:`1px solid ${t.inputBorder}`,color:t.text,fontSize:17,fontWeight:700,width:"100%",outline:"none",fontFamily:"inherit",padding:"0 0 4px 0",marginBottom:8 }}
+                            />
+                            {/* Description */}
+                            <textarea
+                              value={selNode.description||""}
+                              onChange={e=>upd({description:e.target.value})}
+                              placeholder="Description (location, purpose, notes…)"
+                              rows={2}
+                              style={{...inpS,resize:"vertical",lineHeight:1.6,fontSize:11,color:t.textMuted,marginBottom:10}}
+                            />
+                            {/* Stats row */}
+                            <div style={{ display:"flex",gap:16,flexWrap:"wrap" }}>
+                              {[
+                                {v:cnts.total,  l:"Machines",  c:t.textMuted},
+                                {v:cnts.running,l:"Running",   c:"#00e676"},
+                                {v:cnts.down,   l:"Anomalies", c:cnts.down>0?"#ff9100":t.textFaint},
+                              ].map(k=>(
+                                <div key={k.l} style={{ display:"flex",flexDirection:"column" }}>
+                                  <span style={{ fontSize:16,fontWeight:900,color:k.c,fontFamily:"monospace",lineHeight:1 }}>{k.v}</span>
+                                  <span style={{ fontSize:9,color:t.textFaint,marginTop:2 }}>{k.l}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                          <button onClick={()=>setConf({type:sel.type,id:sel.id})} style={{ padding:"6px 12px",background:"#1a0a0a",color:"#fc8181",border:"1px solid #ff174433",borderRadius:6,cursor:"pointer",fontSize:10,flexShrink:0 }}>🗑️</button>
                         </div>
                       </Card>
+                      {/* ─── EXTRA FIELDS (workshop only — OEE thresholds & location) ─── */}
+                      {sel.type==="workshop"&&(
+                        <Card t={t}>
+                          <SLabel t={t}>⚙️ Workshop Settings</SLabel>
+                          <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(200px,1fr))",gap:12 }}>
+                            <FLabel label="Location / Hall" t={t}>
+                              <input value={selNode.location||""} onChange={e=>upd({location:e.target.value})} placeholder="e.g. Hall 3, Floor 2" style={inpS}/>
+                            </FLabel>
+                            <FLabel label="Responsible" t={t}>
+                              <input value={selNode.responsible||""} onChange={e=>upd({responsible:e.target.value})} placeholder="e.g. J. Smith" style={inpS}/>
+                            </FLabel>
+                          </div>
+                          <div style={{ marginTop:14 }}>
+                            <div style={{ fontSize:9,fontWeight:700,color:t.secLabel,letterSpacing:"0.14em",textTransform:"uppercase",marginBottom:10 }}>OEE Thresholds for this workshop</div>
+                            <div style={{ display:"flex",gap:12,flexWrap:"wrap",alignItems:"flex-start" }}>
+                              {[
+                                {key:"good", label:"Good ≥", color:"#00e676", default:0.85, hint:"Green zone"},
+                                {key:"warn", label:"Warning ≥", color:"#ff9100", default:0.65, hint:"Orange zone — below = red"},
+                              ].map(th=>{
+                                const cur=(selNode.oeeThreshold||{})[th.key]??th.default;
+                                return(
+                                  <div key={th.key} style={{ flex:1,minWidth:160,background:t.cardBg2,borderRadius:8,padding:"12px 14px",border:`1px solid ${th.color}44` }}>
+                                    <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8 }}>
+                                      <span style={{ fontSize:10,fontWeight:700,color:th.color }}>{th.label}</span>
+                                      <span style={{ fontSize:16,fontWeight:900,color:th.color,fontFamily:"monospace" }}>{Math.round(cur*100)}%</span>
+                                    </div>
+                                    <input type="range" min={1} max={100} value={Math.round(cur*100)}
+                                      onChange={e=>upd({oeeThreshold:{...(selNode.oeeThreshold||{good:0.85,warn:0.65}),[th.key]:Number(e.target.value)/100}})}
+                                      style={{ width:"100%",accentColor:th.color,cursor:"pointer" }}/>
+                                    <div style={{ fontSize:9,color:t.textFaint,marginTop:4 }}>{th.hint}</div>
+                                  </div>
+                                );
+                              })}
+                              <div style={{ flex:1,minWidth:160,background:t.cardBg2,borderRadius:8,padding:"12px 14px",border:`1px solid #ff174444` }}>
+                                <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8 }}>
+                                  <span style={{ fontSize:10,fontWeight:700,color:"#ff1744" }}>Critical below</span>
+                                  <span style={{ fontSize:16,fontWeight:900,color:"#ff1744",fontFamily:"monospace" }}>{Math.round(((selNode.oeeThreshold||{}).warn??0.65)*100)}%</span>
+                                </div>
+                                <div style={{ display:"flex",gap:4,marginTop:8 }}>
+                                  {[["#00e676","Good"],[`#ff9100`,"Warning"],["#ff1744","Critical"]].map(([c,l])=>(
+                                    <div key={l} style={{ flex:1,background:c+"22",border:`1px solid ${c}44`,borderRadius:5,padding:"4px 6px",textAlign:"center" }}>
+                                      <span style={{ fontSize:8,color:c,fontWeight:700 }}>{l}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        </Card>
+                      )}
+                      {/* ─── SITE extra fields ─── */}
+                      {sel.type==="site"&&(
+                        <Card t={t}>
+                          <SLabel t={t}>📍 Site Details</SLabel>
+                          <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(200px,1fr))",gap:12 }}>
+                            <FLabel label="Address / City" t={t}>
+                              <input value={selNode.address||""} onChange={e=>upd({address:e.target.value})} placeholder="e.g. Lyon, France" style={inpS}/>
+                            </FLabel>
+                            <FLabel label="Site Manager" t={t}>
+                              <input value={selNode.manager||""} onChange={e=>upd({manager:e.target.value})} placeholder="e.g. M. Dupont" style={inpS}/>
+                            </FLabel>
+                            <FLabel label="Country" t={t}>
+                              <input value={selNode.country||""} onChange={e=>upd({country:e.target.value})} placeholder="e.g. France" style={inpS}/>
+                            </FLabel>
+                            <FLabel label="Timezone" t={t}>
+                              <input value={selNode.timezone||""} onChange={e=>upd({timezone:e.target.value})} placeholder="e.g. Europe/Paris" style={inpS}/>
+                            </FLabel>
+                          </div>
+                        </Card>
+                      )}
+                      {/* ─── BUILDING extra fields ─── */}
+                      {sel.type==="building"&&(
+                        <Card t={t}>
+                          <SLabel t={t}>🏢 Building Details</SLabel>
+                          <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(200px,1fr))",gap:12 }}>
+                            <FLabel label="Floor count" t={t}>
+                              <input type="number" min={1} value={selNode.floors||1} onChange={e=>upd({floors:Number(e.target.value)})} style={inpS}/>
+                            </FLabel>
+                            <FLabel label="Surface (m²)" t={t}>
+                              <input type="number" min={0} value={selNode.surface||""} onChange={e=>upd({surface:Number(e.target.value)})} placeholder="0" style={inpS}/>
+                            </FLabel>
+                            <FLabel label="Building Manager" t={t}>
+                              <input value={selNode.manager||""} onChange={e=>upd({manager:e.target.value})} placeholder="e.g. A. Martin" style={inpS}/>
+                            </FLabel>
+                          </div>
+                        </Card>
+                      )}
                       <Card t={t}>
                         <div style={{ display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:12 }}>
                           <SLabel t={t}>{clabel}s</SLabel>
